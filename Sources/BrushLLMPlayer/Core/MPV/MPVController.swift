@@ -5,6 +5,7 @@ import Libmpv
 /// Events surfaced to the app layer. All events are delivered on the main thread.
 enum MPVEvent {
     case propertyChange(name: String, value: MPVPropertyValue?)
+    case audioDriverReply(requestID: UInt64, driver: String?)
     case startFile(entryID: Int)
     case loadHook(id: UInt64)
     case unloadHook(id: UInt64)
@@ -19,6 +20,12 @@ enum MPVPropertyValue {
     case int(Int)
     case double(Double)
     case string(String)
+    case audioDevices([AudioOutputDevice])
+}
+
+struct AudioOutputDevice: Equatable, Identifiable {
+    let id: String
+    let name: String
 }
 
 /// Thin, thread-safe wrapper around the libmpv client API.
@@ -33,6 +40,7 @@ enum MPVPropertyValue {
 final class MPVController {
     private(set) var mpv: OpaquePointer?
     private(set) var renderContext: OpaquePointer?
+    private var systemAudioDevice = "auto"
 
     /// Serial queue that only drains mpv events.
     private let eventQueue = DispatchQueue(label: "dev.brushllm.player.mpv.events", qos: .userInteractive)
@@ -63,6 +71,8 @@ final class MPVController {
         ("ab-loop-a", MPV_FORMAT_DOUBLE),
         ("ab-loop-b", MPV_FORMAT_DOUBLE),
         ("audio-delay", MPV_FORMAT_DOUBLE),
+        ("audio-device-list", MPV_FORMAT_NODE),
+        ("current-ao", MPV_FORMAT_STRING),
         // Track/chapter/playlist data is re-read on demand; observe for change signals.
         ("track-list", MPV_FORMAT_NONE),
         ("chapter-list", MPV_FORMAT_NONE),
@@ -94,7 +104,17 @@ final class MPVController {
         setOption("audio-file-auto", "no")
         setOption("cover-art-auto", "no")
         setOption("vo", headless ? "null" : "libmpv")
-        if headless { setOption("ao", "null") }
+        if headless {
+            setOption("ao", "null")
+        } else {
+            // AVFoundation follows system route changes and avoids the
+            // CoreAudio AudioUnit hotplug and channel-map issues in mpv 0.41.
+            systemAudioDevice = "avfoundation"
+            setOption("audio-device", systemAudioDevice)
+        }
+        // Keep the audio decoder alive if a new device fails to open, so
+        // switching back to the default output can recover the current file.
+        setOption("audio-fallback-to-null", "yes")
         setOption("hwdec", hardwareDecoding ? "auto-safe" : "no")
         // Direct rendering (decoder writes straight into VO buffers) runs a
         // buffer-allocation callback through mpv's dispatch — which deadlocks
@@ -323,6 +343,22 @@ final class MPVController {
         chk(mpv_set_property_string(mpv, name, value), "set \(name)")
     }
 
+    func setAudioDevice(_ device: String) -> Bool {
+        guard let mpv else { return false }
+        let mpvDevice = device == "auto" ? systemAudioDevice : device
+        let result = mpvDevice.withCString { pointer in
+            var value = pointer
+            return mpv_set_property_async(mpv, 0, "audio-device", MPV_FORMAT_STRING, &value)
+        }
+        chk(result, "set audio-device")
+        return result >= 0
+    }
+
+    func requestAudioDriver(requestID: UInt64) {
+        guard let mpv else { return }
+        chk(mpv_get_property_async(mpv, requestID, "current-ao", MPV_FORMAT_STRING), "get current-ao")
+    }
+
     func getFlag(_ name: String) -> Bool? {
         guard let mpv else { return nil }
         var data: Int32 = 0
@@ -403,6 +439,20 @@ final class MPVController {
                 self?.eventHandler?(.propertyChange(name: name, value: value))
             }
 
+        case MPV_EVENT_GET_PROPERTY_REPLY:
+            let requestID = event.pointee.reply_userdata
+            let property = event.pointee.data?.assumingMemoryBound(to: mpv_event_property.self).pointee
+            let driver: String?
+            if event.pointee.error >= 0, let property, String(cString: property.name) == "current-ao",
+               case .string(let name)? = Self.parsePropertyValue(property) {
+                driver = name
+            } else {
+                driver = nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.eventHandler?(.audioDriverReply(requestID: requestID, driver: driver))
+            }
+
         case MPV_EVENT_LOG_MESSAGE:
             guard let data = event.pointee.data else { return }
             let message = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
@@ -469,6 +519,21 @@ final class MPVController {
         case MPV_FORMAT_STRING:
             guard let string = data.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee else { return nil }
             return .string(String(cString: string))
+        case MPV_FORMAT_NODE where String(cString: property.name) == "audio-device-list":
+            guard let list = MPVNodeParser.parse(data.assumingMemoryBound(to: mpv_node.self)) as? [[String: Any]] else { return nil }
+            let devices = list.compactMap { entry -> AudioOutputDevice? in
+                guard let id = entry["name"] as? String, id != "auto",
+                      let name = entry["description"] as? String else { return nil }
+                return AudioOutputDevice(id: id, name: name)
+            }
+            // libmpv 0.41's CoreAudio driver can reject the channel map for
+            // explicitly routed devices. Prefer the same device via AVFoundation.
+            let ids = Set(devices.map(\.id))
+            let preferred = devices.filter { device in
+                !device.id.hasPrefix("coreaudio/")
+                    || !ids.contains("avfoundation" + device.id.dropFirst("coreaudio".count))
+            }
+            return .audioDevices(preferred)
         default:
             return nil
         }

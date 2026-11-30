@@ -127,6 +127,28 @@ final class PlayerCoreIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testSilentAudioOutputRestoresDefaultAndKeepsPlaybackRunning() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let media = directory.appendingPathComponent("audio.wav")
+        try wave(seconds: 4).write(to: media)
+        let store = PlaybackStore(fileURL: directory.appendingPathComponent("history.json"), secretStore: MemorySecrets())
+        let player = PlayerCore(playbackStore: store, headless: true)
+        defer { player.shutdown() }
+
+        // The null output stands in for an unavailable device without accessing hardware.
+        player.selectAudioDevice("null")
+        XCTAssertEqual(player.audioDevice, "null")
+        player.open(media)
+        try await waitUntil { player.audioDevice == "auto" && player.position >= 0.25 }
+        XCTAssertEqual(player.mpv.getString("audio-device"), "auto")
+        XCTAssertEqual(player.fileName, media.lastPathComponent)
+        XCTAssertNotNil(player.currentAudioTrack)
+        XCTAssertFalse(player.isPaused)
+    }
+
+    @MainActor
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<300 {
             if condition() { return }
@@ -135,8 +157,8 @@ final class PlayerCoreIntegrationTests: XCTestCase {
         XCTFail("Player did not reach expected state")
     }
 
-    private func wave() -> Data {
-        let samples = 8000
+    private func wave(seconds: Int = 1) -> Data {
+        let samples = 8000 * seconds
         var data = Data()
         func text(_ value: String) { data.append(contentsOf: value.utf8) }
         func integer<T: FixedWidthInteger>(_ value: T) {

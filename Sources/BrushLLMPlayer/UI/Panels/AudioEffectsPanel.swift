@@ -72,13 +72,15 @@ struct AudioEffectsPanel: View {
 
                 Divider().overlay(BrushLLMPlayerTheme.controlSeparator)
 
-                // MARK: Audio output device (IINA audioDeviceMenu)
+                // MARK: Audio output device
 
                 PanelSection(title: L("audio.device", "Audio Output")) {
-                    Picker(L("audio.device", "Audio Output"), selection: $player.audioDevice) {
+                    Picker(L("audio.device", "Audio Output"), selection: Binding(
+                        get: { player.audioDevice }, set: { player.selectAudioDevice($0) }
+                    )) {
                         Text(L("audio.device-default", "System Default")).tag("auto")
-                        ForEach(player.audioDevices, id: \.device) { device in
-                            Text(device.name).tag(device.device)
+                        ForEach(player.audioDevices) { device in
+                            Text(device.name).tag(device.id)
                         }
                     }
                     .labelsHidden()

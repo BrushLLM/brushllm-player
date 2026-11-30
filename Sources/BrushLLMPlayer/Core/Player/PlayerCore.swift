@@ -57,22 +57,11 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
         didSet { if !isApplyingFromMPV { mpv.setDouble("speed", speed) } }
     }
 
-    // MARK: - Audio output device (IINA audioDeviceMenu)
+    // MARK: - Audio output device
 
-    /// Available audio output devices from mpv's `audio-device-list` node
-    /// property; each item is {name: audio API-specific ID, description:
-    /// human-readable label}. Refreshed once when media starts playing.
-    @Published private(set) var audioDevices: [(name: String, device: String)] = []
-
-    /// The selected audio output device, written to mpv's `audio-device`
-    /// property ("auto" = system default device/driver).
-    @Published var audioDevice: String = "auto" {
-        didSet {
-            guard !isApplyingFromMPV else { return }
-            mpv.setString("audio-device", audioDevice)
-            DebugLog.log("audio-device: \(audioDevice)")
-        }
-    }
+    @Published private(set) var audioDevices: [AudioOutputDevice] = []
+    @Published private(set) var audioDevice = "auto"
+    private var audioDeviceRequestID: UInt64 = 0
 
     // MARK: - System media control (Now Playing)
 
@@ -576,30 +565,10 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
 
     // MARK: - Audio output device
 
-    /// Reloads the audio device list from mpv's `audio-device-list` node
-    /// property (IINA `getAudioDevices`) and adopts the currently active
-    /// `audio-device` so the picker reflects reality. Called when media
-    /// starts playing — the list is static otherwise (devices appear once
-    /// the audio output initializes).
-    func refreshAudioDevices() {
-        guard let raw = mpv.getNode("audio-device-list") as? [[String: Any]] else { return }
-        let devices = raw.compactMap { entry -> (name: String, device: String)? in
-            guard let name = entry["name"] as? String,
-                  let description = entry["description"] as? String else { return nil }
-            return (name: description, device: name)
-        }
-        // mpv re-fires properties with identical content; skip equal lists
-        // (tuples are not Equatable, compare element-wise).
-        let unchanged = devices.count == audioDevices.count
-            && !zip(devices, audioDevices).contains { $0.name != $1.name || $0.device != $1.device }
-        guard !unchanged else { return }
-        audioDevices = devices
-        // Adopt the device mpv actually uses (e.g. a configured device that
-        // vanished and fell back to auto).
-        isApplyingFromMPV = true
-        audioDevice = mpv.getString("audio-device") ?? "auto"
-        isApplyingFromMPV = false
-        DebugLog.log("audio devices: \(devices.count)")
+    func selectAudioDevice(_ device: String) {
+        guard !isShuttingDown, device != audioDevice, mpv.setAudioDevice(device) else { return }
+        audioDeviceRequestID &+= 1
+        audioDevice = device
     }
 
     // MARK: - Playlist
@@ -1316,6 +1285,12 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
         case .propertyChange(let name, let value):
             handlePropertyChange(name, value)
 
+        case .audioDriverReply(let requestID, let driver):
+            if requestID == audioDeviceRequestID, driver == "null" {
+                DebugLog.log("Requested audio output failed to open; restoring system default")
+                selectAudioDevice("auto")
+            }
+
         case .startFile(let entryID):
             stopHistoryUpdates(readMPV: false)
             stopRecording()
@@ -1331,9 +1306,6 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
             isBuffering = true
             loadErrorMessage = nil
             startBufferingTimer()
-            // Refresh the device list once when media starts playing; mpv
-            // probed the audio output at init, so the list is available here.
-            refreshAudioDevices()
             nowPlaying?.updatePlaybackState(player: self)
 
         case .loadHook(let id):
@@ -1438,6 +1410,19 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
             if case .double(let newSpeed)? = value {
                 speed = newSpeed
                 nowPlaying?.updatePlaybackState(player: self)
+            }
+        case "audio-device-list":
+            if case .audioDevices(let devices)? = value, devices != audioDevices {
+                let selectedDeviceDisappeared = audioDevices.contains { $0.id == audioDevice }
+                    && !devices.contains { $0.id == audioDevice }
+                audioDevices = devices
+                if selectedDeviceDisappeared { selectAudioDevice("auto") }
+            }
+        case "current-ao":
+            // A failed route uses mpv's silent output temporarily. Confirm
+            // the failure after queued device changes to avoid a stale reset.
+            if case .string("null")? = value, audioDevice != "auto" {
+                mpv.requestAudioDriver(requestID: audioDeviceRequestID)
             }
         case "eof-reached":
             if case .flag(let eof)? = value, eof { isPaused = true }
