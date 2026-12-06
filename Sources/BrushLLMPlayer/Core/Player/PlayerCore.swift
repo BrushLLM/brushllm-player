@@ -46,12 +46,13 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
     @Published private(set) var chapters: [ChapterInfo] = []
     @Published private(set) var currentChapter: Int?
 
-    /// User-facing settings mirrored into mpv properties.
+    /// App volume and mute remain stable across mpv output changes.
     @Published var volume: Double = 100 {
-        didSet { if !isApplyingFromMPV { mpv.setDouble("volume", volume) } }
+        didSet { if volume != oldValue { applyPlaybackVolume() } }
     }
+    let volumeAdjusted = PassthroughSubject<Void, Never>()
     @Published var isMuted = false {
-        didSet { if !isApplyingFromMPV { mpv.setFlag("mute", isMuted) } }
+        didSet { if isMuted != oldValue { applyPlaybackVolume() } }
     }
     @Published var speed: Double = 1 {
         didSet { if !isApplyingFromMPV { mpv.setDouble("speed", speed) } }
@@ -62,6 +63,7 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
     @Published private(set) var audioDevices: [AudioOutputDevice] = []
     @Published private(set) var audioDevice = "auto"
     private var audioDeviceRequestID: UInt64 = 0
+    private var audioDriver: String?
 
     // MARK: - System media control (Now Playing)
 
@@ -544,6 +546,17 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
     func seek(relative seconds: Double) {
         guard !isIdle, !isShuttingDown, seconds.isFinite else { return }
         mpv.command("seek", [String(format: "%.3f", seconds), "relative+exact"])
+    }
+
+    func adjustVolume(by delta: Double) {
+        let next = min(max(volume + delta, 0), 130)
+        if volume != next { volume = next }
+        volumeAdjusted.send()
+    }
+
+    private func applyPlaybackVolume() {
+        guard !isShuttingDown else { return }
+        mpv.applyPlaybackVolume(volume, muted: isMuted, driver: audioDriver)
     }
 
     func stop() {
@@ -1291,6 +1304,9 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
                 selectAudioDevice("auto")
             }
 
+        case .audioReconfigured:
+            applyPlaybackVolume()
+
         case .startFile(let entryID):
             stopHistoryUpdates(readMPV: false)
             stopRecording()
@@ -1397,15 +1413,11 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
                     nowPlaying?.updatePlaybackState(player: self)
                 }
             }
-        case "volume":
-            if case .double(let level)? = value, level.isFinite { volume = level }
         case "duration":
             if case .double(let dur)? = value {
                 duration = max(dur, 0)
                 nowPlaying?.updatePlaybackState(player: self)
             }
-        case "mute":
-            if case .flag(let muted)? = value { isMuted = muted }
         case "speed":
             if case .double(let newSpeed)? = value {
                 speed = newSpeed
@@ -1421,8 +1433,16 @@ final class PlayerCore: ObservableObject, @unchecked Sendable {
         case "current-ao":
             // A failed route uses mpv's silent output temporarily. Confirm
             // the failure after queued device changes to avoid a stale reset.
-            if case .string("null")? = value, audioDevice != "auto" {
-                mpv.requestAudioDriver(requestID: audioDeviceRequestID)
+            if case .string(let driver)? = value {
+                if audioDriver != driver {
+                    audioDriver = driver
+                    applyPlaybackVolume()
+                }
+                if driver == "null", audioDevice != "auto" {
+                    mpv.requestAudioDriver(requestID: audioDeviceRequestID)
+                }
+            } else {
+                audioDriver = nil
             }
         case "eof-reached":
             if case .flag(let eof)? = value, eof { isPaused = true }

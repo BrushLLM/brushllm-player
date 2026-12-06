@@ -264,12 +264,12 @@ struct BrushLLMPlayerCommands: Commands {
             .keyboardShortcut("m", modifiers: [])
 
             Button(L("menu.volume-up", "Volume Up")) {
-                player.volume = min(player.volume + 5, 130)
+                player.adjustVolume(by: 5)
             }
             .keyboardShortcut(.upArrow, modifiers: [])
 
             Button(L("menu.volume-down", "Volume Down")) {
-                player.volume = max(player.volume - 5, 0)
+                player.adjustVolume(by: -5)
             }
             .keyboardShortcut(.downArrow, modifiers: [])
         }

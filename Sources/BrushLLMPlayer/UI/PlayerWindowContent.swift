@@ -18,6 +18,7 @@ struct PlayerWindowContent: View {
     @State private var fullscreenControlsVisible = false
     @State private var pointerAtFullscreenControls = false
     @State private var usingFullscreenControls = false
+    @State private var volumeHintID: UUID?
     @FocusState private var fullscreenRevealFocused: Bool
 
     private var viewing: Bool {
@@ -27,6 +28,7 @@ struct PlayerWindowContent: View {
     private var fullscreenToolsAvailable: Bool { player.isFullscreen && !player.isFullscreenTransitioning }
 
     var body: some View {
+        let hintID = volumeHintID
         GeometryReader { geometry in
             let narrowLayout = geometry.size.width < 800
             let compact = narrowLayout ? !expandedWhenNarrow : collapsedWhenWide
@@ -59,11 +61,15 @@ struct PlayerWindowContent: View {
             .overlay(alignment: .bottom) {
                 if fullscreenToolsAvailable && !fullscreenControlsVisible { fullscreenRevealHandle }
             }
+            .overlay(alignment: .topTrailing) {
+                if fullscreenToolsAvailable && volumeHintID != nil { fullscreenVolumeHint }
+            }
             .onChange(of: fullscreenToolsAvailable) { _, available in
                 if !available {
                     fullscreenControlsVisible = false
                     pointerAtFullscreenControls = false
                     usingFullscreenControls = false
+                    volumeHintID = nil
                 }
             }
             .onChange(of: narrowLayout, initial: true) { _, value in
@@ -79,6 +85,14 @@ struct PlayerWindowContent: View {
             guard shouldHideFullscreenControls else { return }
             try? await Task.sleep(for: .milliseconds(180))
             if !Task.isCancelled && shouldHideFullscreenControls { fullscreenControlsVisible = false }
+        }
+        .onReceive(player.volumeAdjusted) { _ in
+            if fullscreenToolsAvailable { volumeHintID = UUID() }
+        }
+        .task(id: hintID) {
+            guard let hintID else { return }
+            try? await Task.sleep(for: .milliseconds(1200))
+            if !Task.isCancelled && volumeHintID == hintID { volumeHintID = nil }
         }
         .background(viewing ? BrushLLMPlayerTheme.videoMatte : BrushLLMPlayerTheme.window)
         .frame(minWidth: player.isMiniWindow ? 300 : 640, minHeight: player.isMiniWindow ? 160 : 340)
@@ -181,6 +195,25 @@ struct PlayerWindowContent: View {
     private func revealFullscreenControls() {
         pointerAtFullscreenControls = true
         fullscreenControlsVisible = true
+    }
+
+    private var fullscreenVolumeHint: some View {
+        let level = (player.volume / 100).formatted(.percent.precision(.fractionLength(0)))
+        return HStack(spacing: 8) {
+            Image(systemName: player.isMuted || player.volume == 0 ? "speaker.slash" : "speaker.wave.2")
+                .foregroundStyle(BrushLLMPlayerTheme.viewingAccent)
+            Text(level).monospacedDigit()
+        }
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(BrushLLMPlayerTheme.viewingText)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(BrushLLMPlayerTheme.viewingSurface, in: .rect(cornerRadius: DesignRadius.row))
+        .padding(24)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L("controls.volume", "Volume"))
+        .accessibilityValue(player.isMuted ? "\(level), \(L("menu.mute", "Mute"))" : level)
+        .allowsHitTesting(false)
     }
 
     private var fullscreenRevealHandle: some View {

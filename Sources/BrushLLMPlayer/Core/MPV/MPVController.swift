@@ -6,6 +6,7 @@ import Libmpv
 enum MPVEvent {
     case propertyChange(name: String, value: MPVPropertyValue?)
     case audioDriverReply(requestID: UInt64, driver: String?)
+    case audioReconfigured
     case startFile(entryID: Int)
     case loadHook(id: UInt64)
     case unloadHook(id: UInt64)
@@ -59,8 +60,6 @@ final class MPVController {
         ("pause", MPV_FORMAT_FLAG),
         ("time-pos", MPV_FORMAT_DOUBLE),
         ("duration", MPV_FORMAT_DOUBLE),
-        ("volume", MPV_FORMAT_DOUBLE),
-        ("mute", MPV_FORMAT_FLAG),
         ("speed", MPV_FORMAT_DOUBLE),
         ("eof-reached", MPV_FORMAT_FLAG),
         ("idle-active", MPV_FORMAT_FLAG),
@@ -111,6 +110,9 @@ final class MPVController {
             // CoreAudio AudioUnit hotplug and channel-map issues in mpv 0.41.
             systemAudioDevice = "avfoundation"
             setOption("audio-device", systemAudioDevice)
+            // Give the app time to restore the renderer gain before a new
+            // output starts playing with its initial unity gain.
+            setOption("audio-wait-open", "0.08")
         }
         // Keep the audio decoder alive if a new device fails to open, so
         // switching back to the default output can recover the current file.
@@ -344,13 +346,29 @@ final class MPVController {
     }
 
     func setAudioDevice(_ device: String) -> Bool {
-        guard let mpv else { return false }
-        let mpvDevice = device == "auto" ? systemAudioDevice : device
-        let result = mpvDevice.withCString { pointer in
-            var value = pointer
-            return mpv_set_property_async(mpv, 0, "audio-device", MPV_FORMAT_STRING, &value)
+        setStringAsync("audio-device", device == "auto" ? systemAudioDevice : device)
+    }
+
+    func applyPlaybackVolume(_ level: Double, muted: Bool, driver: String?) {
+        if driver == "avfoundation" {
+            // This gain applies to samples already queued in the renderer.
+            // Keep mpv's cubic volume curve and use software gain only for boost.
+            let gain = muted ? 0 : 100 * pow(min(level, 100) / 100, 3)
+            setStringAsync("ao-volume", String(gain))
+            setStringAsync("volume", String(max(level, 100)))
+        } else {
+            setStringAsync("volume", String(muted ? 0 : level))
         }
-        chk(result, "set audio-device")
+    }
+
+    @discardableResult
+    private func setStringAsync(_ name: String, _ string: String) -> Bool {
+        guard let mpv else { return false }
+        let result = string.withCString { pointer in
+            var value = pointer
+            return mpv_set_property_async(mpv, 0, name, MPV_FORMAT_STRING, &value)
+        }
+        chk(result, "set \(name)")
         return result >= 0
     }
 
@@ -451,6 +469,11 @@ final class MPVController {
             }
             DispatchQueue.main.async { [weak self] in
                 self?.eventHandler?(.audioDriverReply(requestID: requestID, driver: driver))
+            }
+
+        case MPV_EVENT_AUDIO_RECONFIG:
+            DispatchQueue.main.async { [weak self] in
+                self?.eventHandler?(.audioReconfigured)
             }
 
         case MPV_EVENT_LOG_MESSAGE:
